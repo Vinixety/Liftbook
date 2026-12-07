@@ -66,10 +66,122 @@ function normalize(d) {
 }
 function load() { try { return normalize(JSON.parse(localStorage.getItem(KEY))); } catch { return fresh(); } }
 let S = load(), saveT = 0, saveWarned = false;
+const bootUpdated = S.updated || 0;
+const inClaude = () => typeof window.claude?.use === 'function';
+function persistLocal() { try { localStorage.setItem(KEY, JSON.stringify(S)); return true; } catch { return false; } }
+function writeLocal() {
+  saveT = 0;
+  if (!persistLocal() && !saveWarned && !cloud.on && !inClaude()) { saveWarned = true; toast('Couldn’t save on this device. Export a backup from Tools.'); }
+}
+// Every change goes through save(): stamped, kept on the device, and synced to the Claude account when available.
 function save(now) {
+  S.updated = Date.now();
   clearTimeout(saveT);
-  const w = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch { if (!saveWarned) { saveWarned = true; toast('Couldn’t save on this device. Export a backup from Tools.'); } } };
-  now ? w() : (saveT = setTimeout(w, 200));
+  now ? writeLocal() : (saveT = setTimeout(writeLocal, 200));
+  cloudSoon(now);
+}
+// Write anything still pending without marking the data as changed (used when the app is hidden).
+function flushNow() {
+  if (saveT) { clearTimeout(saveT); writeLocal(); }
+  if (cloud.t) { clearTimeout(cloud.t); cloud.t = 0; cloudFlush(); }
+}
+
+// ---------- Claude account sync (only when opened as a Claude artifact) ----------
+// Layout: data/users/<id>/meta holds settings, exercises, routines, body weight and the open workout;
+// data/users/<id>/w-YYYY-MM holds that month's workouts (keeps each document well under 256 KiB).
+const cloud = { on: false, db: null, col: null, last: {}, busy: false, again: false, t: 0, err: false, state: 'local', dl: null, desk: null, deskState: null };
+function cloudDocs() {
+  const months = {};
+  for (const w of S.workouts) { const d = new Date(w.start), k = `w-${d.getFullYear()}-${pad2(d.getMonth() + 1)}`; (months[k] = months[k] || []).push(w); }
+  const docs = { meta: { v: 1, updated: S.updated || 0, settings: S.settings, exercises: S.exercises, routines: S.routines, body: S.body, active: S.active || null, rest: S.rest || null } };
+  for (const [k, ws] of Object.entries(months)) docs[k] = { workouts: ws };
+  return docs;
+}
+function cloudSoon(now) {
+  if (!cloud.on) return;
+  clearTimeout(cloud.t);
+  cloud.t = setTimeout(() => { cloud.t = 0; cloudFlush(); }, now ? 0 : 1200);
+}
+async function cloudFlush() {
+  if (!cloud.on) return;
+  if (cloud.busy) { cloud.again = true; return; }
+  cloud.busy = true;
+  try {
+    const docs = cloudDocs();
+    for (const [k, body] of Object.entries(docs)) {
+      const j = JSON.stringify(body);
+      if (cloud.last[k] === j) continue;
+      await cloud.col.doc(k).set(JSON.parse(j));
+      cloud.last[k] = j;
+    }
+    for (const k of Object.keys(cloud.last)) if (!docs[k]) { await cloud.col.doc(k).delete(); delete cloud.last[k]; }
+    if (cloud.err) { cloud.err = false; setSync('synced'); }
+  } catch (e) {
+    const code = e?.code || 'unavailable';
+    if (!cloud.err) {
+      cloud.err = true;
+      toast(code === 'quota_exceeded' ? 'Your Claude storage for Liftbook is full. Export a backup in Tools.' : 'Couldn’t sync just now. Kept on this device; retrying.');
+    }
+    setSync('error');
+    if (!['invalid_argument', 'revoked', 'not_granted', 'capability_disabled', 'capability_removed', 'quota_exceeded'].includes(code)) setTimeout(cloudFlush, 20000);
+  } finally {
+    cloud.busy = false;
+    if (cloud.again) { cloud.again = false; cloudFlush(); }
+  }
+}
+function setSync(st) { cloud.state = st; const el = $('#sync-state'); if (el) el.textContent = syncText(); }
+const syncText = () => ({ synced: 'Synced to your Claude account: open this page on any device to see the same log.', error: 'Sync paused. Your changes are kept on this device and will sync when it reconnects.', loading: 'Connecting to your Claude account…', local: 'Stored on this device only. Export a backup now and then, and before switching phones.' })[cloud.state];
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej({ code: 'unavailable' }), ms))]);
+async function cloudRead() {
+  const snap = await withTimeout(cloud.col.get(), 12000), docs = {};
+  for (const d of snap.docs) if (d.exists) docs[d.id] = JSON.parse(JSON.stringify(d.data()));
+  return docs;
+}
+function adopt(docs) {
+  cloud.last = {};
+  for (const [k, v] of Object.entries(docs)) cloud.last[k] = JSON.stringify(v);
+  const workouts = Object.entries(docs).filter(([k]) => k.startsWith('w-')).flatMap(([, v]) => v.workouts || []);
+  const m = docs.meta;
+  S = normalize({ settings: m.settings, exercises: m.exercises, routines: m.routines, body: m.body, active: m.active || null, rest: m.rest || null, updated: m.updated || 0, workouts });
+  if (!S.active) ui.woOpen = false;
+  persistLocal(); render(); renderWO(); renderRest();
+}
+async function cloudInit() {
+  for (let i = 0; i < 30 && !inClaude(); i++) await new Promise(r => setTimeout(r, 100));
+  if (!inClaude()) return;
+  try {
+    claude.use('downloads').then(d => { cloud.dl = d; }).catch(() => {});
+    claude.use('desktop').then(async d => { cloud.desk = d; try { cloud.deskState = await d?.install?.state?.(); } catch { /* none */ } if (ui.tab === 'tools') render(); }).catch(() => {});
+    const [db, user] = await Promise.all([claude.use('db'), claude.use('user')]);
+    const id = user ? await user.id() : null;
+    if (!db || !id) return;
+    cloud.db = db; cloud.col = db.collection('data/users/' + id);
+    setSync('loading');
+    const docs = await cloudRead();
+    cloud.on = true;
+    if (docs.meta && (docs.meta.updated || 0) >= bootUpdated) adopt(docs);
+    else {
+      for (const [k, v] of Object.entries(docs)) cloud.last[k] = JSON.stringify(v);
+      if (S.updated) cloudFlush();
+    }
+    setSync('synced');
+  } catch {
+    if (cloud.col && !cloud.on) { cloud.on = true; setSync('error'); setTimeout(() => cloudRefresh(true), 20000); }
+  }
+}
+// When the app comes back to the screen, pick up changes made on another device.
+async function cloudRefresh(force) {
+  if (!cloud.on || cloud.busy || cloud.t || saveT) return;
+  try {
+    const m = await withTimeout(cloud.col.doc('meta').get(), 8000);
+    const cu = m.exists ? m.data().updated || 0 : 0;
+    if (cu > (S.updated || 0) || (force && cu === 0 && S.updated)) {
+      if (cu > (S.updated || 0)) { adopt(await cloudRead()); toast('Updated from your other device'); }
+      else cloudFlush();
+    }
+    if (cloud.err) { cloud.err = false; cloudFlush(); }
+    setSync('synced');
+  } catch { setSync('error'); }
 }
 const ui = { tab: 'home', woOpen: !!S.active, prog: 'lifts', range: 90, plate: null, orm: { w: '', r: '' } };
 let installEvt = null;
@@ -437,6 +549,14 @@ function summaryText(w) {
   if (w.prs?.length) lines.push('', `New records: ${w.prs.map(p => `${ex(p.exId).name} ${prVal(p.k, p.v)}`).join('; ')}`);
   return lines.join('\n');
 }
+async function shareText(text) {
+  if (navigator.share && !inClaude()) {
+    try { await navigator.share({ text }); return; } catch (e) { if (e?.name === 'AbortError') return; }
+  }
+  try { await navigator.clipboard.writeText(text); toast('Summary copied. Paste it anywhere.'); return; } catch { /* clipboard blocked */ }
+  const { el } = sheet(`<h2 class="menu-t">Copy your summary</h2><textarea rows="10" readonly aria-label="Workout summary">${esc(text)}</textarea><button class="btn wide" data-act="close">Done</button>`, { cls: 'dialog' });
+  const ta = $('textarea', el); ta.focus(); ta.select();
+}
 function showSummary(w, edited) {
   const prs = w.prs || [];
   const { el, close } = sheet(`<div class="sum">
@@ -449,8 +569,7 @@ function showSummary(w, edited) {
     const x = e.target.closest('[data-x]')?.dataset.x;
     if (x === 'done') close();
     if (x === 'share') {
-      const text = summaryText(w);
-      try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); toast('Summary copied'); } } catch { /* cancelled */ }
+      shareText(summaryText(w));
     }
   });
 }
@@ -640,7 +759,7 @@ function openWorkoutDetail(id) {
       S.active = { id: uid(), editOf: w.id, name: w.name, routineId: w.routineId, start: w.start, end: w.end, notes: w.notes || '', exercises: w.exercises.map(en => ({ id: uid(), exId: en.exId, note: en.note || '', sets: en.sets.map(s => ({ ...s, id: uid(), done: true })) })) };
       save(); openWorkout(); render();
     }
-    if (x === 'share') { const text = summaryText(w); try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); toast('Summary copied'); } } catch { /* cancelled */ } }
+    if (x === 'share') shareText(summaryText(w));
     if (x === 'del') {
       const idx = S.workouts.indexOf(w);
       S.workouts.splice(idx, 1); save(); close(); render();
@@ -701,6 +820,12 @@ function openExercise(id) {
 
 // ---------- views ----------
 function installCard(always) {
+  if (inClaude()) {
+    if (!always) return '';
+    if (cloud.deskState === 'available') return `<div class="card install"><div><strong>Install as a desktop app</strong><span>Its own window and icon on your computer.</span></div><button class="btn primary sm" data-act="desk-install">Install</button></div>`;
+    if (cloud.deskState === 'installed') return `<div class="card install"><div><strong>Desktop app installed</strong><span>Open Liftbook in its own window.</span></div><button class="btn sm" data-act="desk-open">Open</button></div>`;
+    return '';
+  }
   if (standalone() || (!always && S.settings.installHidden)) return '';
   const hide = always ? '' : `<button class="icon-btn" data-act="install-hide" aria-label="Dismiss">${ic('x')}</button>`;
   if (installEvt) return `<div class="card install"><div><strong>Install Liftbook</strong><span>Home-screen app, works offline.</span></div><button class="btn primary sm" data-act="install">Install</button>${hide}</div>`;
@@ -867,11 +992,11 @@ function vTools() {
       ${sw('sound', 'Timer sound')}${sw('vibrate', 'Vibrate when rest ends (Android)')}${sw('wake', 'Keep screen on during workouts')}
     </section>
     ${installCard(true)}
-    <section class="card tool"><h2>Your data</h2><p class="mute">Everything stays on this device; nothing is uploaded. Export a backup now and then, and before switching phones.</p>
+    <section class="card tool"><h2>Your data</h2><p class="mute" id="sync-state">${esc(syncText())}</p>
       <div class="btn-grid"><button class="btn" data-act="export-json">${ic('dl')} Backup</button><button class="btn" data-act="import">Restore</button><button class="btn" data-act="export-csv">${ic('dl')} CSV</button>
       ${S.workouts.length ? '' : '<button class="btn" data-act="sample">Sample data</button>'}<button class="btn ghost-danger" data-act="reset">Erase all</button></div>
     </section>
-    <p class="foot-note">Liftbook · ${S.workouts.length} workouts logged</p>`;
+    <p class="foot-note">Liftbook · ${S.workouts.length} workout${S.workouts.length === 1 ? '' : 's'} logged</p>`;
 }
 const VIEWS = { home: vHome, history: vHistory, progress: vProgress, routines: vRoutines, tools: vTools };
 function render() {
@@ -891,7 +1016,20 @@ function route() {
 }
 
 // ---------- data import/export ----------
-function saveFile(name, text, type) {
+async function saveFile(name, text, type) {
+  if (inClaude()) {
+    const dl = cloud.dl || await claude.use('downloads').catch(() => null);
+    if (dl) {
+      try { await dl.save({ filename: name, data: text }); toast('File saved'); }
+      catch (e) {
+        if (e?.code === 'declined') return;
+        if (e?.code === 'rate_limited') { toast('Finish the open save prompt first'); return; }
+        if (e?.code === 'host_unavailable') { toast('This app can’t save files. Open Liftbook in a browser to export.'); return; }
+        toast('Couldn’t save the file here');
+      }
+      return;
+    }
+  }
   const blob = new Blob([text], { type });
   try {
     const file = new File([blob], name, { type });
@@ -1031,6 +1169,8 @@ const ACT = {
     S = fresh(); ui.woOpen = false; save(true); renderWO(); renderRest(); render(); toast('All data erased');
   },
   'install': async () => { if (!installEvt) return; installEvt.prompt(); try { await installEvt.userChoice; } catch { /* dismissed */ } installEvt = null; render(); },
+  'desk-install': async () => { try { await cloud.desk?.install?.request?.(); cloud.deskState = await cloud.desk?.install?.state?.(); render(); } catch { toast('Couldn’t install here. Use the Claude desktop app.'); } },
+  'desk-open': async () => { try { await cloud.desk?.install?.open?.(); } catch { /* not available */ } },
   'install-hide': () => { S.settings.installHidden = true; save(); render(); },
 };
 const fromPlateInput = () => parseFloat(($('#pc-t')?.value || '').replace(',', '.'));
@@ -1081,21 +1221,22 @@ document.addEventListener('submit', e => {
 });
 document.addEventListener('pointerdown', unlockAudio, { once: true });
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') save(true);
-  else { tick(); if (S.active && ui.woOpen) wake(true); }
+  if (document.visibilityState === 'hidden') flushNow();
+  else { tick(); if (S.active && ui.woOpen) wake(true); cloudRefresh(); }
 });
-addEventListener('pagehide', () => save(true));
+addEventListener('pagehide', flushNow);
 addEventListener('hashchange', route);
 addEventListener('storage', e => { if (e.key === KEY) { S = load(); render(); renderWO(); renderRest(); } });
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; render(); });
 addEventListener('appinstalled', () => { installEvt = null; render(); });
 
-if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
-  addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => { /* not available here */ }));
+if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol) && document.querySelector('link[rel=manifest]')) {
+  addEventListener('load', () => { if (!inClaude()) navigator.serviceWorker.register('sw.js').catch(() => { /* not available here */ }); });
 }
 navigator.storage?.persist?.().catch(() => {});
 
 route();
 renderWO();
 renderRest();
+cloudInit();
 }

@@ -16,7 +16,14 @@ An installable phone app (PWA) for logging gym sessions. Once installed it opens
 - **Settings**: kg/lb, default rest time, weekly goal, keep screen on during workouts.
 - **Your data**: JSON backup/restore, CSV export, sample data to try it out.
 
-## Put it on your phone
+## Run it right now
+
+- **Any computer:** double-click `dist/Liftbook.html`. It runs in your browser with no install or server, and your log is saved in that browser.
+- **Claude link:** open the Liftbook artifact on claude.ai from any phone or computer. Your log is saved to your Claude account and syncs between devices. In the Claude desktop app, Tools → "Install as a desktop app" gives it its own window.
+
+`dist/Liftbook.html` is built from the source files: after editing them, run `python3 build.py`.
+
+## Put it on your phone as an installed app
 
 A PWA has to be served over HTTPS once so your phone can install it. After that it runs offline. Free options:
 
@@ -48,4 +55,5 @@ To try it on a computer: `python3 -m http.server 8000` in this folder, then open
 | `app.js` | All app logic |
 | `data.js` | Built-in exercises and starter routines; edit to add your own defaults |
 | `sw.js` | Offline caching |
+| `build.py`, `dist/Liftbook.html` | Builds the one-file version that runs by double-clicking |
 | `manifest.webmanifest`, `icons/` | Install name, icons and home-screen shortcuts |
